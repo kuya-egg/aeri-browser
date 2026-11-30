@@ -1,6 +1,7 @@
 //! The strip across the top (Top Tabs, or a pinned top bar) and the window
 //! lights the strip and the sidebar's band share.
 
+use aeri_core::keymap::Shortcut;
 use aeri_core::layout::TabPlace;
 use gpui::{ClickEvent, Context, div, prelude::*, px};
 
@@ -159,8 +160,13 @@ impl WindowFrame {
             })
             .invisible()
             .group_hover("strip", |style| style.visible())
+            // As ⌘T: the floating composer, and a tab only once something
+            // is picked in it.
             .on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
-                this.send(AppMsg::NewHome { window });
+                this.send(AppMsg::Shortcut {
+                    window,
+                    shortcut: Shortcut::NewTab,
+                });
             }))
             .child(symbol("plus", 10., Weight::Medium, t.icon_muted))
     }
