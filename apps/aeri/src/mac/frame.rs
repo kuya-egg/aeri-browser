@@ -26,7 +26,7 @@ use aeri_core::ids::TabId;
 use aeri_core::layout::{Layout, Side};
 use block2::RcBlock;
 use futures::channel::mpsc::UnboundedSender;
-use objc2::rc::Retained;
+use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, ProtocolObject, Sel};
 use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_app_kit::{
@@ -377,8 +377,7 @@ impl Frame {
     /// Resizes only the live panes and their controls along a drag or glide.
     pub(super) fn layout_panes(&self, frame: &NSWindow) {
         let page = self.page_rect(frame);
-        let radius = self.insets(frame).radius;
-        self.sync_secondary(frame, page, radius);
+        self.sync_secondary(frame, page, &self.insets(frame));
         let focused = self.focused_rect(page);
         if let Some(window) = self.active_window()
             && window.frame() != focused
@@ -404,8 +403,8 @@ impl Frame {
             return;
         };
         let page = self.page_rect(&frame);
-        let radius = self.insets(&frame).radius;
-        self.sync_secondary(&frame, page, radius);
+        let insets = self.insets(&frame);
+        self.sync_secondary(&frame, page, &insets);
         let focused = self.focused_rect(page);
         let active = self.active.get();
         for (id, tab) in self.tabs.borrow().iter() {
@@ -423,7 +422,7 @@ impl Frame {
             if tab.frame() != rect {
                 tab.setFrame_display(rect, visible);
             }
-            round_page(tab, radius);
+            round_card(tab, &frame, &insets);
         }
         if let Some([side, strip]) = self.overlays.borrow().as_ref() {
             let rect = frame.frame();
@@ -528,7 +527,7 @@ impl Frame {
         };
         let home = self.home_tab.get() == Some(tab);
         let page = self.page_rect(&frame);
-        self.sync_secondary(&frame, page, self.insets(&frame).radius);
+        self.sync_secondary(&frame, page, &self.insets(&frame));
         next.setFrame_display(self.focused_rect(page), !home);
         self.order_page(&frame, &next, home);
         let previous = self.shown.replace(Some(next.clone()));
@@ -829,18 +828,89 @@ pub(super) fn style_card(window: &NSWindow) {
 }
 
 /// The page's corner radius: 10 as a card, 0 edge to edge (Search
-/// `Metrics.cardRadius`, passed as `cards ? 10 : 0`, `Stage.swift`).
+/// `Metrics.cardRadius`, passed as `cards ? 10 : 0`, `Stage.swift`), on
+/// every corner.
 pub(super) fn round_page(window: &NSWindow, radius: f64) {
+    round_corners(window, radius, ALL_CORNERS);
+}
+
+/// Rounds a tab window as the page card: its top corners stay square where
+/// the strip or the bookmarks bar meets its top edge
+/// ([`PageInsets::flush_top`]), as the frame's card edge does.
+pub(super) fn round_card(window: &NSWindow, frame: &NSWindow, insets: &PageInsets) {
+    let corners = if insets.flush_top {
+        BOTTOM_CORNERS
+    } else {
+        ALL_CORNERS
+    };
+    round_corners(window, insets.radius, corners);
+    shape_window(window, frame, insets.flush_top);
+}
+
+/// `kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner`: the bottom corners of
+/// an unflipped view's layer.
+const BOTTOM_CORNERS: usize = 0b0011;
+const ALL_CORNERS: usize = 0b1111;
+
+fn round_corners(window: &NSWindow, radius: f64, corners: usize) {
     let Some(view) = window.contentView() else {
         return;
     };
-    // SAFETY: a CALayer message on the main thread; `layer` is live while
+    // SAFETY: CALayer messages on the main thread; `layer` is live while
     // the view is.
     unsafe {
         let layer: *mut AnyObject = msg_send![&*view, layer];
         if let Some(layer) = layer.as_ref() {
             let _: () = msg_send![layer, setCornerRadius: radius];
+            let _: () = msg_send![layer, setMaskedCorners: corners];
         }
+    }
+}
+
+/// macOS 26 and later clip every window to its own corner radii (16 pt),
+/// above the content layer, and AppKit re-applies them whenever the window
+/// is placed, resized or moved to a screen, so no layer mask holds against
+/// them. A tab window takes the frame window's radius, with square top
+/// corners when `square_top`. The radii are AppKit's private
+/// `-[NSWindow _setCornerRadii:]` with an `NSViewCornerRadii`; earlier
+/// macOS have neither and keep their shape. Sets them only on a change.
+fn shape_window(window: &NSWindow, frame: &NSWindow, square_top: bool) {
+    let Some(radii_class) = AnyClass::get(c"NSViewCornerRadii") else {
+        return;
+    };
+    // SAFETY: AppKit messages on the main thread, each selector checked
+    // before it is sent; `current` is live for this call.
+    unsafe {
+        let settable: bool = msg_send![window, respondsToSelector: sel!(_setCornerRadii:)];
+        let readable: bool = msg_send![frame, respondsToSelector: sel!(_cornerRadius)];
+        if !settable || !readable {
+            return;
+        }
+        let radius: f64 = msg_send![frame, _cornerRadius];
+        let top = if square_top { 0. } else { radius };
+        let current: *mut AnyObject = msg_send![window, _cornerRadii];
+        if let Some(current) = current.as_ref() {
+            let top_left: f64 = msg_send![current, topLeft];
+            let top_right: f64 = msg_send![current, topRight];
+            let bottom_left: f64 = msg_send![current, bottomLeft];
+            let bottom_right: f64 = msg_send![current, bottomRight];
+            if top_left == top
+                && top_right == top
+                && bottom_left == radius
+                && bottom_right == radius
+            {
+                return;
+            }
+        }
+        let radii: Allocated<AnyObject> = msg_send![radii_class, alloc];
+        let radii: Retained<AnyObject> = msg_send![
+            radii,
+            initWithTopLeft: top,
+            topRight: top,
+            bottomLeft: radius,
+            bottomRight: radius
+        ];
+        let _: () = msg_send![window, _setCornerRadii: &*radii];
     }
 }
 
