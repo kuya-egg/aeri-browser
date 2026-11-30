@@ -19,6 +19,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use aeri_cef::TabObserver;
 use aeri_core::appearance::Motion;
@@ -27,7 +28,7 @@ use aeri_core::layout::{Layout, Side};
 use block2::RcBlock;
 use futures::channel::mpsc::UnboundedSender;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, ProtocolObject, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject, Sel};
 use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationDidBecomeActiveNotification,
@@ -847,30 +848,121 @@ pub(super) fn round_page(window: &NSWindow, radius: f64) {
 /// The slide-out chrome has no editor. GPUI's panel class is key and main
 /// eligible even when transparent; these two overlays must not take focus
 /// from the frame, page, or floating address bar.
+///
+/// The overlays are marked (an associated object), and GPUI's panel class
+/// answers NO for marked windows and as before for the rest (the address
+/// bar is a panel too). Changing the overlay's class instead (`set_class`)
+/// broke AppKit's key-value observation of it: closing a window threw in
+/// `-[NSWindow dealloc]` ("Cannot remove an observer … for the key path
+/// _windowLayerContext"), inside GPUI's `dealloc`, and the app aborted.
 fn make_overlay_mouse_only(window: &NSWindow) {
-    extern "C-unwind" fn no(_: &AnyObject, _: Sel) -> Bool {
-        Bool::NO
+    let object: &AnyObject = window;
+    // SAFETY: an associated object with the assign policy on a live window;
+    // the value is only compared with null, never sent a message.
+    unsafe {
+        objc2::ffi::objc_setAssociatedObject(
+            (object as *const AnyObject).cast_mut(),
+            (&raw const MOUSE_ONLY).cast(),
+            (object as *const AnyObject).cast_mut(),
+            objc2::ffi::OBJC_ASSOCIATION_ASSIGN,
+        );
     }
-
-    let window: &AnyObject = window;
-    let class = AnyClass::get(c"AeriChromeOverlayPanel").unwrap_or_else(|| {
-        let mut class = ClassBuilder::new(c"AeriChromeOverlayPanel", window.class())
-            .expect("could not create Aeri chrome overlay subclass");
-        // SAFETY: Both AppKit selectors return BOOL and take no arguments.
-        unsafe {
-            class.add_method(
-                sel!(canBecomeKeyWindow),
-                no as extern "C-unwind" fn(_, _) -> _,
-            );
-            class.add_method(
-                sel!(canBecomeMainWindow),
-                no as extern "C-unwind" fn(_, _) -> _,
-            );
+    let class = observed_class(object.class());
+    for (selector, original) in [
+        (sel!(canBecomeKeyWindow), &CAN_BECOME_KEY),
+        (sel!(canBecomeMainWindow), &CAN_BECOME_MAIN),
+    ] {
+        if !original.load(Ordering::Acquire).is_null() {
+            continue;
         }
-        class.register()
-    });
-    // SAFETY: The subclass adds no fields or destruction behavior.
-    unsafe { AnyObject::set_class(window, class) };
+        // SAFETY: objc runtime calls on the main thread; the replacement
+        // matches the selectors' `B@:` signature and calls the IMP it
+        // replaces for unmarked windows.
+        unsafe {
+            let method = objc2::ffi::class_getInstanceMethod(class, selector);
+            if method.is_null() {
+                continue;
+            }
+            let Some(imp) = objc2::ffi::method_getImplementation(method) else {
+                continue;
+            };
+            original.store(imp as *mut c_void, Ordering::Release);
+            let replacement = std::mem::transmute::<
+                extern "C-unwind" fn(*mut AnyObject, Sel) -> Bool,
+                unsafe extern "C-unwind" fn(),
+            >(if selector == sel!(canBecomeKeyWindow) {
+                can_become_key
+            } else {
+                can_become_main
+            });
+            let types = objc2::ffi::method_getTypeEncoding(method);
+            // Inherited (from NSWindow): add it to the panel class only.
+            if !objc2::ffi::class_addMethod(class.cast_mut(), selector, replacement, types)
+                .as_bool()
+            {
+                objc2::ffi::method_setImplementation(method, replacement);
+            }
+        }
+    }
+}
+
+/// Key for the associated object that marks an overlay.
+static MOUSE_ONLY: u8 = 0;
+/// GPUI's panel class's own answers, kept for unmarked windows.
+static CAN_BECOME_KEY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static CAN_BECOME_MAIN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+fn mouse_only(this: *mut AnyObject) -> bool {
+    // SAFETY: reading an associated object of a live window.
+    unsafe { !objc2::ffi::objc_getAssociatedObject(this, (&raw const MOUSE_ONLY).cast()).is_null() }
+}
+
+fn ask_original(original: &AtomicPtr<c_void>, this: *mut AnyObject, sel: Sel) -> Bool {
+    let imp = original.load(Ordering::Acquire);
+    if imp.is_null() {
+        return Bool::NO;
+    }
+    // SAFETY: `imp` is the class's own IMP for this `B@:` selector.
+    unsafe {
+        let imp = std::mem::transmute::<
+            *mut c_void,
+            extern "C-unwind" fn(*mut AnyObject, Sel) -> Bool,
+        >(imp);
+        imp(this, sel)
+    }
+}
+
+extern "C-unwind" fn can_become_key(this: *mut AnyObject, sel: Sel) -> Bool {
+    if mouse_only(this) {
+        Bool::NO
+    } else {
+        ask_original(&CAN_BECOME_KEY, this, sel)
+    }
+}
+
+extern "C-unwind" fn can_become_main(this: *mut AnyObject, sel: Sel) -> Bool {
+    if mouse_only(this) {
+        Bool::NO
+    } else {
+        ask_original(&CAN_BECOME_MAIN, this, sel)
+    }
+}
+
+/// `class`, or the class it stands for when it is key-value observation's
+/// runtime subclass (`NSKVONotifying_…`).
+fn observed_class(class: &AnyClass) -> *const AnyClass {
+    let mut class: *const AnyClass = class;
+    // SAFETY: walking a live class's superclass chain.
+    unsafe {
+        while !class.is_null() {
+            let name = std::ffi::CStr::from_ptr(objc2::ffi::class_getName(class));
+            if !name.to_bytes().starts_with(b"NSKVONotifying_") {
+                break;
+            }
+            class = objc2::ffi::class_getSuperclass(class);
+        }
+    }
+    class
 }
 
 extern "C-unwind" fn shares_parent_key_state(
